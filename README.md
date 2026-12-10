@@ -27,6 +27,7 @@
   - [Limitations](#limitations)
 - [Results](#results)
   - [How to reproduce](#how-to-reproduce)
+- [Hyperparameter Tuning](#hyperparameter-tuning)
 - [Project Status](#project-status)
 - [License](#license)
 - [References](#references)
@@ -55,6 +56,7 @@ Test accuracy on the official `test.txt` split (3669 images), mean ± sample sta
 - **Training script with CLI:** configurable epochs, batch size, data directory and log directory.
 - **Experiment tracking:** every run gets its own folder (`runs/<date>_<experiment>/`) with a `train.log`, a `metrics.csv` (one row per epoch), a `config.json` (all arguments, seed, library versions, GPU and git commit), a `summary.json` (validation and final test metrics), the test confusion matrix of the selected checkpoint as a PNG, and TensorBoard logs (train/validation loss and accuracy, learning rate, per-epoch validation confusion matrix). tqdm shows loss, accuracy and learning rate live.
 - **Reproducibility:** seeds for Python, NumPy, PyTorch and the DataLoader (`--seed`, default 42), recorded in `config.json`; a fixed data split that does not depend on the training seed; `scripts/run_experiments.sh` re-runs every reported experiment.
+- **Hyperparameter search on validation only:** optimizer, learning rate, weight decay, momentum and label smoothing are CLI flags (defaults reproduce the original runs); `oxiii_pet.utils.tune` runs a resumable grid search with `--no_test`, so the test split is never loaded during tuning.
 - **Checkpointing and resume:** `last_model.pth` (final epoch) and `best_model.pth` (best validation accuracy) are saved for both models; the from-scratch run can be resumed.
 - **Inference script:** classify one image or a whole folder with the same preprocessing as evaluation, printing the top-3 breeds.
 - **CPU and GPU support:** training and evaluation run on CUDA when available and fall back to the CPU otherwise.
@@ -70,8 +72,10 @@ Test accuracy on the official `test.txt` split (3669 images), mean ± sample sta
 ├── splits/
 │   └── trainval_80_20_seed0.json         # fixed train/validation image lists (stratified, split seed 0)
 ├── scripts/
-│   └── run_experiments.sh                # runs experiments A, B, C for seeds 42, 43, 44
+│   ├── run_experiments.sh                # runs experiments A, B, C for seeds 42, 43, 44
+│   └── tune_and_rerun.sh                 # grid search for B and A, then re-runs A, B, C with the winners
 ├── results/                              # summary.md, plots, per-seed logs/metrics; legacy_test_selected/ = superseded runs
+│   └── tuning/                           # per-trial logs/metrics, trials.csv and best.json for A and B
 └── src/
     └── oxiii_pet/
         ├── dataset/
@@ -91,6 +95,7 @@ Test accuracy on the official `test.txt` split (3669 images), mean ± sample sta
             ├── inference.py              # Shared preprocessing and checkpoint loading for test.py
             ├── plot_metrics.py           # Train vs validation curves from metrics.csv (one run or mean ± std)
             ├── aggregate_results.py      # Collects multi-seed runs into results/ (tables and plots)
+            ├── tune.py                   # Validation-only grid search (trials.csv, best.json)
             └── export_tb_images.py       # Export a TensorBoard image (confusion matrix) to PNG
 ```
 
@@ -265,6 +270,17 @@ uv run python -m oxiii_pet.model.train --epochs 50 --batch_size 32 --dir data
 | `--num_workers` | `-w` | `4` | DataLoader worker processes |
 | `--split_file` | | `splits/trainval_80_20_seed0.json` | Train/validation image lists |
 
+Both training scripts (this one and the [transfer-learning](#transfer-learning) one) also accept these hyperparameter flags. The defaults reproduce the original runs:
+
+| Argument | Default | Description |
+|----------|---------|-------------|
+| `--optimizer` | `sgd` | `sgd` or `adamw` |
+| `--lr` | `1e-2` | Peak learning rate (cosine-annealed to 0) |
+| `--weight_decay`, `--wd` | `1e-4` | Weight decay |
+| `--momentum` | `0.9` | SGD momentum (ignored by AdamW) |
+| `--label_smoothing` | `0.0` | Label smoothing of the training loss; validation and test loss stay plain cross-entropy |
+| `--no_test` | off | Skip the test split entirely (used for tuning); `summary.json` holds validation metrics only |
+
 After every epoch the model is evaluated on the validation split. Two checkpoints are written: `last_model.pth` after every epoch, and `best_model.pth` whenever validation accuracy strictly improves (on a tie the earlier epoch is kept). Each checkpoint stores the epoch, model, optimizer, scheduler and RNG state, the best validation accuracy and epoch, and the class names. After the last epoch, both checkpoints are evaluated once on the test split; the results go to `summary.json` and `train.log`, and the test confusion matrix of `best_model.pth` is saved as `test_confusion_matrix_best_val.png` in the run folder.
 
 To resume an interrupted run, pass the checkpoint and the same `--run_dir` and `--epochs` so the learning-rate schedule stays consistent and `metrics.csv` keeps growing. Checkpoints also store the random-number state, so a resumed run continues with new data orders and augmentations instead of replaying epoch 1. The final test evaluation runs when the resumed run finishes:
@@ -360,14 +376,16 @@ uv run python -m oxiii_pet.transfer_learning.train -n 37 --epoch 10 --batch_size
 | `--num_workers` | `-w` | `4` | DataLoader worker processes |
 | `--split_file` | | `splits/trainval_80_20_seed0.json` | Train/validation image lists |
 
+The hyperparameter flags (`--optimizer`, `--lr`, `--weight_decay`, `--momentum`, `--label_smoothing`, `--no_test`) are the same as for the [from-scratch script](#2-train-the-model). Only parameters with `requires_grad=True` (the head and `layer4`) are passed to the optimizer.
+
 Evaluation and checkpoints work as in the from-scratch script: validation after every epoch, `last_model.pth` every epoch, `best_model.pth` on strictly better validation accuracy, and one test evaluation of each checkpoint after the last epoch. Both checkpoints store the model weights, epoch, validation accuracy, class names and weights version. The run folder gets the same `train.log`, `metrics.csv`, `config.json`, `summary.json`, test confusion matrix and TensorBoard logs. Resuming is not supported.
 
 ## Training Configuration
 
 | Component | Setting |
 |-----------|---------|
-| Loss | `CrossEntropyLoss` |
-| Optimizer | SGD, learning rate `1e-2`, momentum `0.9`, weight decay `1e-4` |
+| Loss | `CrossEntropyLoss` (optional label smoothing on the training loss) |
+| Optimizer | SGD, learning rate `1e-2`, momentum `0.9`, weight decay `1e-4` (defaults; configurable, see [Hyperparameter Tuning](#hyperparameter-tuning)) |
 | LR schedule | `CosineAnnealingLR` over all epochs (`T_max` = number of epochs), stepped once per epoch |
 | Weight init | Kaiming normal (convolutions), BatchNorm weight 1 / bias 0, Linear `N(0, 0.01)` |
 | Train transforms | `RandomResizedCrop(224, scale=(0.6, 1.0))`, `RandomHorizontalFlip`, ImageNet mean/std normalization |
@@ -398,7 +416,7 @@ flowchart TD
 
 **Data.** The official Oxford-IIIT Pet splits are used: `trainval.txt` (3680 images) and `test.txt` (3669 images). `trainval.txt` is split once into train (80%, 2944 images) and validation (20%, 736 images), stratified by breed with split seed 0 (`sklearn.model_selection.train_test_split`). The image lists are committed in [`splits/trainval_80_20_seed0.json`](splits/trainval_80_20_seed0.json) and created by `oxiii_pet.dataset.make_split`. The split seed is independent of the training seed, so all runs, and both the 37-breed and the cat-vs-dog task, use the same images. The cat-vs-dog task uses the same image lists, with the species as the label.
 
-**Test set.** The test split is never used for model selection, early stopping or any hyperparameter choice. It is evaluated exactly once per checkpoint (`best_model.pth` and `last_model.pth`) after the last epoch of a run. The hyperparameters are the ones the repo already used before the validation split was added; no hyperparameter search was run.
+**Test set.** The test split is never used for model selection, early stopping or any hyperparameter choice. It is evaluated exactly once per checkpoint (`best_model.pth` and `last_model.pth`) after the last epoch of a run. The numbers in [Results](#results) use the hyperparameters the repo already used before the validation split was added. The [hyperparameter search](#hyperparameter-tuning) that followed runs with `--no_test` and ranks trials on validation accuracy only, so the test split plays no part in it either.
 
 **Augmentation.** Training: `RandomResizedCrop(224, scale=(0.6, 1.0))`, `RandomHorizontalFlip`, ImageNet mean/std normalization. Validation and test: `Resize((224, 224))` and the same normalization.
 
@@ -418,7 +436,7 @@ flowchart TD
 
 - **A vs B is not a pure pretraining comparison.** The two models differ in more than pretraining: A trains for 50 epochs and updates all ~23.6M parameters with BatchNorm in train mode; B trains for 10 epochs, updates only `layer4` and the head, keeps BatchNorm statistics fixed and has a larger head (two linear layers).
 - **Only 3 seeds.** The standard deviations are rough estimates of run-to-run variation, not precise confidence intervals.
-- **No hyperparameter search.** All settings are fixed defaults; better settings exist, especially for training from scratch.
+- **Reported results are untuned.** The tables in [Results](#results) use fixed defaults. A validation-only search is in progress (see [Hyperparameter Tuning](#hyperparameter-tuning)) and already shows better settings for training from scratch; the tuned re-runs have not been done yet. The search itself uses one seed and a small validation split, so small differences between trials are within noise.
 - **Not bit-deterministic.** Seeds are set, but cuDNN is not forced into deterministic mode, so a GPU re-run can give slightly different numbers.
 - **One dataset and one split.** All results are on Oxford-IIIT Pet with its official test split and one train/validation split; they say nothing about other datasets.
 - **Small validation split.** With 736 validation images (about 20 per breed), the best-epoch choice is itself noisy.
@@ -508,9 +526,69 @@ uv run python -m oxiii_pet.transfer_learning.test -n 2 -c runs/2026-11-13_C_tran
 
 cuDNN is not forced into deterministic mode, so a re-run on a GPU will not reproduce these numbers bit-for-bit.
 
+## Hyperparameter Tuning
+
+> **Status (2026-11-25): in progress.** The B search is complete (18/18 trials). The A search stopped during trial `t08` (8/12 done), so A's current winner covers only `t00`–`t07`. The re-runs of A, B and C with the tuned hyperparameters (seeds 42–44) have not been run yet, so [Results](#results) still shows the untuned defaults.
+
+**Protocol.** Each trial is a normal training run with `--no_test`: it trains on the train split, evaluates on the validation split every epoch and never loads the test split. All trials use training seed 42 and the same data split. Trials are ranked by best-epoch validation accuracy; on a tie the earlier trial in the grid wins, and every grid starts with the original configuration (`t00`), so a change has to beat the baseline to be picked. Only the optimizer, learning rate, weight decay and label smoothing are searched; batch size 32, cosine schedule, augmentation and model are fixed.
+
+- **B** (transfer, 37 breeds) is tuned with its full budget of 10 epochs: a 3 × 3 grid of optimizer/learning rate × weight decay, each with label smoothing 0 and 0.1.
+- **A** (from scratch) is tuned on a **20-epoch** budget instead of 50 to keep the search affordable on one laptop GPU; the final runs use 50 epochs. The A grid was extended after the first trials (`t08`–`t11`: lower SGD learning rates, label smoothing, a lower AdamW learning rate), still based on validation results only.
+- **C** (cat vs dog) is not tuned and reuses B's winner: same model, and its validation accuracy is already about 99.9%, so a search could not separate the trials.
+
+**B: transfer learning, 37 breeds, 10 epochs** (best-epoch validation accuracy, seed 42, 736 images)
+
+| Optimizer, lr, weight decay | Label smoothing 0 | Label smoothing 0.1 |
+|-----------------------------|:-:|:-:|
+| SGD, `1e-2`, `1e-4` (original) | 95.52% (`t00`, baseline) | **96.20%** (`t01`, best) |
+| SGD, `3e-3`, `1e-4` | 95.38% | 95.52% |
+| SGD, `3e-2`, `1e-4` | diverged | diverged |
+| SGD, `1e-2`, `1e-3` | 94.97% | 95.92% |
+| SGD, `3e-3`, `1e-3` | 95.92% | 95.52% |
+| SGD, `3e-2`, `1e-3` | diverged | diverged |
+| AdamW, `1e-4`, `1e-2` | 95.38% | 95.92% |
+| AdamW, `3e-4`, `1e-2` | 95.11% | 95.65% |
+| AdamW, `1e-3`, `1e-2` | 93.34% | 94.29% |
+
+"Diverged": the loss became NaN in the first epoch and validation accuracy stayed at chance (2.72%). The winner (`t01`) only adds label smoothing 0.1 to the original settings and beats the baseline by 0.68 points, i.e. 5 of 736 validation images, with one seed. That is about the size of the seed-to-seed spread of B's validation accuracy (± 0.51%), so B's tuning gain is not established yet; the 3-seed re-run will show whether it holds on the test split.
+
+**A: from scratch, 37 breeds, 20-epoch budget** (best-epoch validation accuracy, seed 42)
+
+| Trial | Optimizer | lr | Weight decay | Label smoothing | Val acc (epoch) |
+|-------|-----------|:--:|:------------:|:---------------:|:---------------:|
+| `t00` (original) | SGD | `1e-2` | `1e-4` | 0 | 20.24% (20) |
+| `t01` | SGD | `1e-2` | `5e-4` | 0 | 16.71% (17) |
+| `t02` | SGD | `5e-2` | `1e-4` | 0 | 9.38% (18) |
+| `t03` | SGD | `5e-2` | `5e-4` | 0 | 9.65% (20) |
+| `t04` | SGD | `1e-1` | `1e-4` | 0 | 4.35% (12) |
+| `t05` | SGD | `1e-1` | `5e-4` | 0 | 7.07% (17) |
+| `t06` | SGD | `5e-2` | `5e-4` | 0.1 | 11.82% (19) |
+| `t07` | AdamW | `1e-3` | `5e-2` | 0 | **35.46%** (20) |
+| `t08` | SGD | `5e-3` | `1e-4` | 0 | not run yet |
+| `t09` | SGD | `1e-2` | `1e-4` | 0.1 | not run yet |
+| `t10` | AdamW | `3e-4` | `5e-2` | 0 | not run yet |
+| `t11` | AdamW | `1e-3` | `5e-2` | 0.1 | not run yet |
+
+Higher SGD learning rates hurt the from-scratch model, and AdamW (`t07`) is far ahead of every SGD trial: 35.46% vs 20.24% for the original settings after 20 epochs. This gap is much larger than the noise of one seed, so A is expected to improve with tuning. Each A trial takes about 12 minutes, each B trial about 3 minutes.
+
+Per-trial `config.json`, `metrics.csv`, `summary.json` and `train.log`, plus `trials.csv` and the winner in `best.json`, are in [`results/tuning/`](results/tuning/).
+
+**Run or resume the search and the tuned re-runs**
+
+```bash
+# Grid search for B, then A (finished trials are skipped, so this resumes an interrupted search),
+# then A, B, C with the winners for seeds 42, 43, 44, aggregated into results/tuned/.
+nohup bash -l scripts/tune_and_rerun.sh > runs/tune_and_rerun.log 2>&1 &
+
+# Or step by step
+uv run python -m oxiii_pet.utils.tune --exp A --dry_run   # print the trial commands only
+uv run python -m oxiii_pet.utils.tune --exp B             # run (or resume) the B grid
+uv run python -m oxiii_pet.utils.tune --best_args B       # print the winning flags, e.g. --optimizer=sgd --lr=0.01 ...
+```
+
 ## Project Status
 
-The project is complete: data pipeline, ResNet-50 from scratch, training with TensorBoard logging and checkpointing, a transfer-learning variant, and an evaluation protocol with a held-out validation split and 3 seeds. On the 37-breed test split the from-scratch model reaches 31.99 ± 1.13% and the fine-tuned pretrained model 92.39 ± 0.27% (see [Results](#results)).
+The project is complete: data pipeline, ResNet-50 from scratch, training with TensorBoard logging and checkpointing, a transfer-learning variant, and an evaluation protocol with a held-out validation split and 3 seeds. On the 37-breed test split the from-scratch model reaches 31.99 ± 1.13% and the fine-tuned pretrained model 92.39 ± 0.27% (see [Results](#results)). A validation-only hyperparameter search is in progress (see [Hyperparameter Tuning](#hyperparameter-tuning)).
 
 **Done**
 
@@ -528,6 +606,12 @@ The project is complete: data pipeline, ResNet-50 from scratch, training with Te
 - [x] Transfer learning from ImageNet-pretrained ResNet-50 (frozen backbone except `layer4`, BatchNorm kept in eval mode)
 - [x] Stratified train/validation split; checkpoint selection on validation; test split evaluated once per run
 - [x] Experiments repeated with 3 seeds, reported as mean ± std
+- [x] Configurable optimizer, learning rate, weight decay and label smoothing; validation-only grid search (B complete)
+
+**In progress**
+
+- [ ] Finish the A search (`t08`–`t11`)
+- [ ] Re-run A, B, C with the tuned hyperparameters (seeds 42–44) and report them next to the untuned results
 
 ## License
 
